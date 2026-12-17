@@ -271,21 +271,40 @@ namespace amdisa
     }
 
     // Parses an unsigned integer string of any length in the given radix and keeps its low 64 bits.
-    // std::stoul is only 32 bits wide on Windows and throws for wider values (e.g. 128-bit encoding identifiers).
+    // Accepts the same input as std::stoul (leading whitespace, optional '+', optional "0x"/"0X" prefix for radix 16,
+    // parsing stops at the first non-digit character), but never throws: std::stoul is only 32 bits wide on Windows
+    // and throws for wider values (e.g. 128-bit encoding identifiers).
     static bool StringToIdentifier(const std::string& text, uint32_t radix, uint64_t& value)
     {
-        bool is_valid   = radix >= 2 && radix <= 16;
-        bool has_digits = false;
-        value           = 0;
-        for (auto char_iter = text.begin(); is_valid && char_iter != text.end(); ++char_iter)
+        value = 0;
+        if (radix < 2 || radix > 16)
         {
-            const char c = *char_iter;
-            if (std::isspace(static_cast<unsigned char>(c)))
-            {
-                continue;
-            }
+            return false;
+        }
 
-            uint32_t digit = radix;
+        size_t pos = 0;
+        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])))
+        {
+            ++pos;
+        }
+
+        if (pos < text.size() && text[pos] == '+')
+        {
+            ++pos;
+        }
+
+        // Skip a "0x"/"0X" prefix for radix 16, but only when a hex digit follows (as std::stoul does).
+        if (radix == 16 && pos + 2 < text.size() && text[pos] == '0' && (text[pos + 1] == 'x' || text[pos + 1] == 'X') &&
+            std::isxdigit(static_cast<unsigned char>(text[pos + 2])))
+        {
+            pos += 2;
+        }
+
+        bool has_digits = false;
+        for (; pos < text.size(); ++pos)
+        {
+            const char c     = text[pos];
+            uint32_t   digit = radix;
             if (c >= '0' && c <= '9')
             {
                 digit = c - '0';
@@ -299,14 +318,17 @@ namespace amdisa
                 digit = c - 'A' + 10;
             }
 
-            is_valid   = digit < radix;
-            has_digits = true;
+            if (digit >= radix)
+            {
+                break;
+            }
 
             // Unsigned arithmetic wraps modulo 2^64, which keeps exactly the low 64 bits.
-            value = value * radix + digit;
+            value      = value * radix + digit;
+            has_digits = true;
         }
 
-        return is_valid && has_digits;
+        return has_digits;
     }
 
     static void AppendStringNode(const std::string& string_value, std::shared_ptr<GenericExpressionNode>& parent_node)

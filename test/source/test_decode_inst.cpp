@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -187,6 +188,45 @@ static std::string WidenEncodingIdentifiers(const std::string& xml)
     return widened;
 }
 
+// Rewrites every binary encoding identifier as a hexadecimal one with a "0x" prefix (low 64 bits).
+static std::string HexifyEncodingIdentifiers(const std::string& xml)
+{
+    static const std::string kIdentifierOpen    = "<EncodingIdentifier Radix=\"2\">";
+    static const std::string kHexIdentifierOpen = "<EncodingIdentifier Radix=\"16\">0x";
+    static const std::string kIdentifierClose   = "</EncodingIdentifier>";
+
+    std::string hexified;
+    hexified.reserve(xml.size());
+    size_t current_pos = 0;
+    size_t open_pos    = xml.find(kIdentifierOpen);
+    while (open_pos != std::string::npos)
+    {
+        const size_t value_pos = open_pos + kIdentifierOpen.size();
+        const size_t close_pos = xml.find(kIdentifierClose, value_pos);
+        if (close_pos == std::string::npos)
+        {
+            break;
+        }
+
+        uint64_t value = 0;
+        for (size_t i = value_pos; i < close_pos; ++i)
+        {
+            value = (value << 1) | (xml[i] == '1' ? 1 : 0);
+        }
+
+        std::stringstream hex_value;
+        hex_value << std::hex << std::uppercase << value;
+        hexified.append(xml, current_pos, open_pos - current_pos);
+        hexified.append(kHexIdentifierOpen);
+        hexified.append(hex_value.str());
+        current_pos = close_pos;
+        open_pos    = xml.find(kIdentifierOpen, close_pos);
+    }
+
+    hexified.append(xml, current_pos, std::string::npos);
+    return hexified;
+}
+
 // Machine code below is listed in dword order (dword 0 first) and verified with llvm-objdump --mcpu=gfx950.
 TEST_CASE("Test to decode of CDNA4 F8F6F4 MFMA instructions", "[isa_decoder][binary][cdna4][f8f6f4]")
 {
@@ -272,6 +312,31 @@ TEST_CASE("Test to decode of an instruction stream with encoding identifiers wid
     amdisa::IsaDecoder decoder;
     std::string        msg;
     REQUIRE(decoder.Initialize(kWideXml.c_str(), kWideXml.size(), msg));
+
+    const auto kArchitecture = decoder.GetArchitecture();
+    REQUIRE(kArchitecture != amdisa::GpuArchitecture::kUnknown);
+
+    std::vector<uint32_t> machine_code_stream;
+    std::string           expected_instruction_name;
+    GetTestCaseStream(kArchitecture, machine_code_stream, expected_instruction_name);
+
+    std::vector<amdisa::InstructionInfoBundle> info_stream;
+    REQUIRE(decoder.DecodeInstructionStream(machine_code_stream, info_stream, msg));
+    REQUIRE(info_stream[0].bundle[0].instruction_name == expected_instruction_name);
+}
+
+TEST_CASE("Test to decode of an instruction stream with hexadecimal encoding identifiers (using in-memory XML)",
+          "[isa_decoder][binary][stream][membuf]")
+{
+    std::string xml;
+    REQUIRE(ReadSpecFile(xml));
+    const std::string kHexXml = HexifyEncodingIdentifiers(xml);
+    REQUIRE(kHexXml.find("Radix=\"16\">0x") != std::string::npos);
+
+    // Same identifier values, written as "0x"-prefixed hexadecimal: decoding must be unaffected.
+    amdisa::IsaDecoder decoder;
+    std::string        msg;
+    REQUIRE(decoder.Initialize(kHexXml.c_str(), kHexXml.size(), msg));
 
     const auto kArchitecture = decoder.GetArchitecture();
     REQUIRE(kArchitecture != amdisa::GpuArchitecture::kUnknown);
