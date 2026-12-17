@@ -64,6 +64,8 @@ namespace amdisa
     static const char* kStringWarningApiInitSameMappingInst = "Warning: Id is mapping to the same instruction.";
     static const char* kStringWarningApiInitSameMappingEnc  = "Warning: Id is mapping to the same instruction encoding.";
     static const char* kStringWarningSegBits                = "Warning: Marked with SEG field, but doesn't match with constants.";
+    static const char* kStringWarningAmbiguousEncoding      = "Warning: More than one instruction encoding matches the instruction, using the last match.";
+    static const char* kStringWarningSkippedEncoding        = "Warning: Encoding identifier lies beyond bit 63 and is not supported, skipping encoding: ";
 
     // Encoding modifier definitions. Constructed based on the PDF ISA.
     static const char* kModifierNameNegation       = "NEG";
@@ -130,6 +132,7 @@ namespace amdisa
     {
         std::shared_ptr<Instruction>         instruction_ptr          = nullptr;
         std::shared_ptr<InstructionEncoding> instruction_encoding_ptr = nullptr;
+        bool                                 is_ambiguous             = false;
     };
 
     // *** INTERNALLY-LINKED AUXILIARY FUNCTIONS - BEGIN ***
@@ -932,8 +935,12 @@ namespace amdisa
 
         for (const auto& range : field.ranges)
         {
-            uint64_t current_mask = static_cast<uint64_t>((1 << range.bit_count) - 1) << range.bit_offset;
-            mask |= current_mask;
+            // Ranges beyond bit 63 cannot be represented in the 64-bit mask.
+            if (range.bit_offset < 64)
+            {
+                uint64_t current_mask = (range.bit_count < 64 ? (1ULL << range.bit_count) - 1 : ~0ULL) << range.bit_offset;
+                mask |= current_mask;
+            }
         }
 
         return mask;
@@ -949,9 +956,10 @@ namespace amdisa
             // Dereference the iterator.
             const auto& single_encoding = *encoding_iterator;
 
-            // Mask the encoding identifier bits.
-            uint64_t masked_machine_code = first_dword & (single_encoding.mask | single_encoding.opcode_mask | single_encoding.seg_mask);
-            if (id_to_encodings.find(masked_machine_code) != id_to_encodings.end())
+            // Mask the encoding identifier bits. Encodings without identifier bits in the first dword are not mapped.
+            uint64_t identifier_mask     = single_encoding.mask | single_encoding.opcode_mask | single_encoding.seg_mask;
+            uint64_t masked_machine_code = first_dword & identifier_mask;
+            if (identifier_mask != 0 && id_to_encodings.find(masked_machine_code) != id_to_encodings.end())
             {
                 encoding = id_to_encodings.at(masked_machine_code);
                 if (encoding == nullptr)
@@ -1328,7 +1336,14 @@ namespace amdisa
                     std::cerr << kStringErrorMoreThanOneEncodings << std::endl;
                     std::cerr << "  Instruction: " << found_ptrs.instruction_ptr->name << ": " << std::hex << second_dword << "_" << first_dword << std::endl;
                 }
-                assert(matched_encodings == 1);
+
+                // Report failure to the caller instead of asserting when no encoding matches.
+                // When more than one encoding matches, keep the last match (as before) and flag it.
+                if (matched_encodings == 0)
+                {
+                    found_ptrs.instruction_encoding_ptr = nullptr;
+                }
+                found_ptrs.is_ambiguous = matched_encodings > 1;
             }
         }
 
@@ -1703,12 +1718,20 @@ namespace amdisa
                 // Map identifiers to encodings.
                 for (const Encoding& encoding : spec_data.encodings)
                 {
+                    // Identifier mask is the mask of the encoding fields and the opcode fields.
+                    // Everything else can be safely masked out for this mapping.
+                    uint64_t identifier_mask = (encoding.mask | encoding.opcode_mask | encoding.seg_mask);
+
+                    // An encoding whose identifying fields all lie beyond bit 63 would match any machine code.
+                    if (identifier_mask == 0)
+                    {
+                        this->GetLog().push_back(std::string(kStringWarningSkippedEncoding) + encoding.name);
+                        continue;
+                    }
+
                     for (uint64_t identifier : encoding.identifiers)
                     {
-                        // Identifier mask is the mask of the encoding fields and the opcode fields.
-                        // Everything else can be safely masked out for this mapping.
-                        uint64_t identifier_mask = (encoding.mask | encoding.opcode_mask | encoding.seg_mask);
-                        identifier               = identifier & identifier_mask;
+                        identifier = identifier & identifier_mask;
                         this->MapIdentifierToEncoding(identifier, std::make_shared<Encoding>(encoding));
                     }
                 }
@@ -1728,6 +1751,12 @@ namespace amdisa
                             return encoding.name == instruction_encoding.name;
                         });
                         assert(found_encoding_iterator != spec_data.encodings.end());
+
+                        // Skip instructions of encodings that cannot be identified (see above).
+                        if ((found_encoding_iterator->mask | found_encoding_iterator->opcode_mask | found_encoding_iterator->seg_mask) == 0)
+                        {
+                            continue;
+                        }
 
                         const auto& microcode    = found_encoding_iterator->microcode_format;
                         const auto& op_iter      = GetFieldIterator(microcode, "OP");
@@ -2264,9 +2293,13 @@ namespace amdisa
 
                                 bool are_pointers_retrieved =
                                     instruction_ptrs.instruction_encoding_ptr != nullptr && instruction_ptrs.instruction_ptr != nullptr;
-                                assert(are_pointers_retrieved);
                                 if (are_pointers_retrieved)
                                 {
+                                    if (instruction_ptrs.is_ambiguous)
+                                    {
+                                        log_.push_back(kStringWarningAmbiguousEncoding);
+                                    }
+
                                     // Get the conditional encoding.
                                     if (encoding_ptr->name != instruction_ptrs.instruction_encoding_ptr->name)
                                     {

@@ -127,17 +127,22 @@ namespace amdisa
             // Check that the order in XML are sequential.
             assert(order == range.order);
 
-            // Construct the mask.
-            uint32_t mask = (1ULL << range.bit_count) - 1;
-            uint32_t positioned_mask = mask << current_pos;
+            // Construct the mask. Shifting a 64-bit value by 64 or more is undefined behavior.
+            uint64_t mask            = range.bit_count < 64 ? (1ULL << range.bit_count) - 1 : ~0ULL;
+            uint64_t positioned_mask = current_pos < 64 ? mask << current_pos : 0;
 
             // Get the value.
-            uint64_t positioned_value = (value & positioned_mask) >> current_pos;
+            uint64_t positioned_value = current_pos < 64 ? (value & positioned_mask) >> current_pos : 0;
 
             // Save the retrieved value to the final result.
             order++;
             current_pos += range.bit_count;
-            range_values.push_back(positioned_value << range.bit_offset);
+
+            // Ranges beyond bit 63 cannot be represented in the 64-bit result.
+            if (range.bit_offset < 64)
+            {
+                range_values.push_back(positioned_value << range.bit_offset);
+            }
         }
 
         for (const auto& range_value : range_values)

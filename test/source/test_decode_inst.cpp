@@ -4,7 +4,10 @@
 // C++ libraries.
 #include <vector>
 #include <fstream>
+#include <iterator>
 #include <memory>
+#include <string>
+#include <utility>
 
 // Local libraries.
 #include "amdisa_tests.h"
@@ -127,6 +130,154 @@ TEST_CASE("Test to decode of an instruction stream (using in-memory XML)", "[isa
 
     std::vector<uint32_t> machine_code_stream;
     std::string expected_instruction_name;
+    GetTestCaseStream(kArchitecture, machine_code_stream, expected_instruction_name);
+
+    std::vector<amdisa::InstructionInfoBundle> info_stream;
+    REQUIRE(decoder.DecodeInstructionStream(machine_code_stream, info_stream, msg));
+    REQUIRE(info_stream[0].bundle[0].instruction_name == expected_instruction_name);
+}
+
+// Reads the whole user specified spec file into memory.
+static bool ReadSpecFile(std::string& content)
+{
+    TestConfig&   config = TestConfig::getInstance();
+    std::ifstream file(config.GetXmlPath(), std::ios::binary);
+    if (file.is_open())
+    {
+        content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+
+    return !content.empty();
+}
+
+// Widens every binary encoding identifier to 128 bits by setting its bit 127, while preserving its low 64 bits.
+static std::string WidenEncodingIdentifiers(const std::string& xml)
+{
+    static const std::string kIdentifierOpen  = "<EncodingIdentifier Radix=\"2\">";
+    static const std::string kIdentifierClose = "</EncodingIdentifier>";
+    static const size_t      kWideBitCount    = 128;
+
+    std::string widened;
+    widened.reserve(xml.size() * 2);
+    size_t current_pos = 0;
+    size_t open_pos    = xml.find(kIdentifierOpen);
+    while (open_pos != std::string::npos)
+    {
+        const size_t value_pos = open_pos + kIdentifierOpen.size();
+        const size_t close_pos = xml.find(kIdentifierClose, value_pos);
+        if (close_pos == std::string::npos)
+        {
+            break;
+        }
+
+        const std::string value = xml.substr(value_pos, close_pos - value_pos);
+        widened.append(xml, current_pos, value_pos - current_pos);
+        if (value.size() < kWideBitCount)
+        {
+            widened.append("1");
+            widened.append(kWideBitCount - 1 - value.size(), '0');
+        }
+
+        widened.append(value);
+        current_pos = close_pos;
+        open_pos    = xml.find(kIdentifierOpen, close_pos);
+    }
+
+    widened.append(xml, current_pos, std::string::npos);
+    return widened;
+}
+
+// Machine code below is listed in dword order (dword 0 first) and verified with llvm-objdump --mcpu=gfx950.
+TEST_CASE("Test to decode of CDNA4 F8F6F4 MFMA instructions", "[isa_decoder][binary][cdna4][f8f6f4]")
+{
+    amdisa::IsaDecoder decoder;
+    std::string        msg;
+    TestConfig&        config = TestConfig::getInstance();
+    REQUIRE(decoder.Initialize(config.GetXmlPath(), msg));
+    if (decoder.GetArchitecture() != amdisa::GpuArchitecture::kCdna4)
+    {
+        return;
+    }
+
+    // Only the instruction names are checked: with CBSZ/BLGP selecting FP6/FP4 the source register
+    // widths reported by the decoder (e.g. v[12:19]) still differ from the hardware (e.g. v[12:15]).
+    const std::vector<std::pair<std::vector<uint32_t>, std::string>> kTestCases = {
+        {{0xD3AD0000, 0x04521904}, "V_MFMA_F32_16X16X128_F8F6F4"},  // v[0:3], v[4:11], v[12:19], v[20:23]
+        {{0xD3AE0000, 0x04823110}, "V_MFMA_F32_32X32X64_F8F6F4"},   // v[0:15], v[16:23], v[24:31], v[32:47]
+        {{0xD3AE0438, 0x85A2090C}, "V_MFMA_F32_32X32X64_F8F6F4"},   // v[56:71], v[12:15], v[4:7], v[104:119] cbsz:4 blgp:4
+        {{0xD3CC0000, 0x04022510}, "V_MFMA_F32_32X32X8_F16"},       // v[0:15], v[16:17], v[18:19], v[0:15]
+    };
+
+    for (const auto& test_case : kTestCases)
+    {
+        std::vector<amdisa::InstructionInfoBundle> info_stream;
+        REQUIRE(decoder.DecodeInstructionStream(test_case.first, info_stream, msg));
+        REQUIRE(info_stream.size() == 1);
+        REQUIRE(info_stream[0].bundle[0].instruction_name == test_case.second);
+    }
+
+    // Stream that mixes an F8F6F4 MFMA with other 64-bit VOP3/VOP3P instructions.
+    const std::vector<uint32_t>                kMixedStream = {0xD3AD0000, 0x04521904, 0xD1C30000, 0x040E0501, 0xD3CC0000, 0x04022510};
+    std::vector<amdisa::InstructionInfoBundle> info_stream;
+    REQUIRE(decoder.DecodeInstructionStream(kMixedStream, info_stream, msg));
+    REQUIRE(info_stream.size() == 3);
+    REQUIRE(info_stream[0].bundle[0].instruction_name == "V_MFMA_F32_16X16X128_F8F6F4");
+    REQUIRE(info_stream[1].bundle[0].instruction_name == "V_MAD_U32_U24");
+    REQUIRE(info_stream[2].bundle[0].instruction_name == "V_MFMA_F32_32X32X8_F16");
+}
+
+TEST_CASE("Test to decode of CDNA4 scaled F8F6F4 MFMA instructions without aborting", "[isa_decoder][binary][cdna4][f8f6f4]")
+{
+    amdisa::IsaDecoder decoder;
+    std::string        msg;
+    TestConfig&        config = TestConfig::getInstance();
+    REQUIRE(decoder.Initialize(config.GetXmlPath(), msg));
+    if (decoder.GetArchitecture() != amdisa::GpuArchitecture::kCdna4)
+    {
+        return;
+    }
+
+    // ENC_VOP3PX2 (128 bits) is identified by fields beyond bit 63, which the decoder cannot represent yet.
+    // Decoding must either produce the scaled MFMA or fail with an error message, but never abort or misdecode.
+    const std::vector<std::pair<std::vector<uint32_t>, std::string>> kTestCases = {
+        {{0xD3AC0000, 0x00023318, 0xD3AD0800, 0x04521904}, "V_MFMA_SCALE_F32_16X16X128_F8F6F4"},
+        {{0xD3AC0000, 0x0002491C, 0xD3AE0C38, 0x85A2090C}, "V_MFMA_SCALE_F32_32X32X64_F8F6F4"},
+    };
+
+    for (const auto& test_case : kTestCases)
+    {
+        std::vector<amdisa::InstructionInfoBundle> info_stream;
+        msg.clear();
+        if (decoder.DecodeInstructionStream(test_case.first, info_stream, msg))
+        {
+            REQUIRE(info_stream.size() == 1);
+            REQUIRE(info_stream[0].bundle[0].instruction_name == test_case.second);
+        }
+        else
+        {
+            REQUIRE(!msg.empty());
+        }
+    }
+}
+
+TEST_CASE("Test to decode of an instruction stream with encoding identifiers wider than 64 bits (using in-memory XML)",
+          "[isa_decoder][binary][stream][membuf]")
+{
+    std::string xml;
+    REQUIRE(ReadSpecFile(xml));
+    const std::string kWideXml = WidenEncodingIdentifiers(xml);
+    REQUIRE(kWideXml.size() > xml.size());
+
+    // The low 64 bits of the identifiers are unchanged, hence decoding must be unaffected.
+    amdisa::IsaDecoder decoder;
+    std::string        msg;
+    REQUIRE(decoder.Initialize(kWideXml.c_str(), kWideXml.size(), msg));
+
+    const auto kArchitecture = decoder.GetArchitecture();
+    REQUIRE(kArchitecture != amdisa::GpuArchitecture::kUnknown);
+
+    std::vector<uint32_t> machine_code_stream;
+    std::string           expected_instruction_name;
     GetTestCaseStream(kArchitecture, machine_code_stream, expected_instruction_name);
 
     std::vector<amdisa::InstructionInfoBundle> info_stream;

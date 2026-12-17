@@ -6,6 +6,7 @@
 // C++ libraries.
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <deque>
 #include <set>
 #include <sstream>
@@ -249,8 +250,14 @@ namespace amdisa
         {
             for (const auto& range : field_iterator->ranges)
             {
+                // Ranges beyond bit 63 cannot be represented in the 64-bit mask (shifting by 64 or more is undefined behavior).
+                if (range.bit_offset >= 64)
+                {
+                    continue;
+                }
+
                 // Construct the mask of right size.
-                uint64_t partial_mask = (1ULL << range.bit_count) - 1;
+                uint64_t partial_mask = range.bit_count < 64 ? (1ULL << range.bit_count) - 1 : ~0ULL;
 
                 // Shift the mask to the corresponding field location.
                 partial_mask <<= range.bit_offset;
@@ -261,6 +268,45 @@ namespace amdisa
         }
 
         return mask;
+    }
+
+    // Parses an unsigned integer string of any length in the given radix and keeps its low 64 bits.
+    // std::stoul is only 32 bits wide on Windows and throws for wider values (e.g. 128-bit encoding identifiers).
+    static bool StringToIdentifier(const std::string& text, uint32_t radix, uint64_t& value)
+    {
+        bool is_valid   = radix >= 2 && radix <= 16;
+        bool has_digits = false;
+        value           = 0;
+        for (auto char_iter = text.begin(); is_valid && char_iter != text.end(); ++char_iter)
+        {
+            const char c = *char_iter;
+            if (std::isspace(static_cast<unsigned char>(c)))
+            {
+                continue;
+            }
+
+            uint32_t digit = radix;
+            if (c >= '0' && c <= '9')
+            {
+                digit = c - '0';
+            }
+            else if (c >= 'a' && c <= 'f')
+            {
+                digit = c - 'a' + 10;
+            }
+            else if (c >= 'A' && c <= 'F')
+            {
+                digit = c - 'A' + 10;
+            }
+
+            is_valid   = digit < radix;
+            has_digits = true;
+
+            // Unsigned arithmetic wraps modulo 2^64, which keeps exactly the low 64 bits.
+            value = value * radix + digit;
+        }
+
+        return is_valid && has_digits;
     }
 
     static void AppendStringNode(const std::string& string_value, std::shared_ptr<GenericExpressionNode>& parent_node)
@@ -792,12 +838,12 @@ namespace amdisa
                 while (!should_abort && encoding_identifier_iterator.IsValid())
                 {
                     // Get the Radix attribute.
-                    uint32_t radix_value        = 0;
-                    XmlError radix_read_err     = encoding_identifier_iterator->QueryUnsignedAttribute(kAttributeRadix, &radix_value);
-                    bool     is_radix_retrieved = radix_read_err == tinyxml2::XML_SUCCESS;
-                    if (is_radix_retrieved)
+                    uint32_t radix_value               = 0;
+                    XmlError radix_read_err            = encoding_identifier_iterator->QueryUnsignedAttribute(kAttributeRadix, &radix_value);
+                    bool     is_radix_retrieved        = radix_read_err == tinyxml2::XML_SUCCESS;
+                    uint64_t encoding_identifier_value = 0;
+                    if (is_radix_retrieved && StringToIdentifier(ExtractText(*encoding_identifier_iterator), radix_value, encoding_identifier_value))
                     {
-                        uint64_t encoding_identifier_value = std::stoul(ExtractText(*encoding_identifier_iterator), 0, radix_value);
                         single_encoding.identifiers.push_back(encoding_identifier_value);
                     }
                     else
