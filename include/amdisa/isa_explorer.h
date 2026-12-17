@@ -4,6 +4,7 @@
 #ifndef _AMDISA_ISA_EXPLORER_H_
 #define _AMDISA_ISA_EXPLORER_H_
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>

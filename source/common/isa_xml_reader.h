@@ -5,6 +5,7 @@
 #define ISA_XML_READER_H_
 
 // C++ libraries.
+#include <cstdint>
 #include <vector>
 #include <string>
 
